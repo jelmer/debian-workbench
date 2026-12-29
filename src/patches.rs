@@ -540,19 +540,15 @@ fn read_debian_changes(
 /// * `subpath` - Subpath
 /// * `patch_name` - Suggested patch name
 /// * `description` - Description
-pub fn move_upstream_changes_to_patch<T, U>(
-    local_tree: &T,
-    basis_tree: &U,
+pub fn move_upstream_changes_to_patch(
+    local_tree: &dyn PyWorkingTree,
+    basis_tree: &dyn PyTree,
     subpath: &std::path::Path,
     patch_name: &str,
     description: &str,
     dirty_tracker: Option<&mut breezyshim::dirty_tracker::DirtyTreeTracker>,
     timestamp: Option<chrono::NaiveDate>,
-) -> Result<(Vec<std::path::PathBuf>, String), String>
-where
-    T: PyWorkingTree,
-    U: PyTree,
-{
+) -> Result<(Vec<std::path::PathBuf>, String), String> {
     let timestamp = if let Some(timestamp) = timestamp {
         timestamp
     } else {
