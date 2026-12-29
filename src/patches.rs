@@ -3,9 +3,9 @@ use breezyshim::delta::filter_excluded;
 use breezyshim::error::Error as BrzError;
 use breezyshim::patches::AppliedPatches;
 use breezyshim::prelude::*;
-use breezyshim::tree::{PyTree, Tree};
+use breezyshim::tree::{Kind, PyTree, Tree};
 use breezyshim::workingtree::{PyWorkingTree, WorkingTree};
-use breezyshim::workspace::reset_tree_with_dirty_tracker;
+use breezyshim::workspace::{reset_tree, reset_tree_with_dirty_tracker};
 use breezyshim::RevisionId;
 use debian_changelog::ChangeLog;
 use patchkit::quilt::QuiltPatch;
@@ -443,6 +443,94 @@ pub fn add_patch(
     Ok((specific_files, patchname))
 }
 
+/// Change to a file under debian/, which stays when upstream changes are moved.
+enum DebianChange {
+    Removed(PathBuf),
+    Directory(PathBuf),
+    File {
+        path: PathBuf,
+        contents: Vec<u8>,
+        permissions: std::fs::Permissions,
+    },
+}
+
+impl DebianChange {
+    fn path(&self) -> &Path {
+        match self {
+            DebianChange::Removed(path)
+            | DebianChange::Directory(path)
+            | DebianChange::File { path, .. } => path,
+        }
+    }
+
+    fn apply(&self, tree: &dyn PyWorkingTree) -> Result<(), Box<dyn std::error::Error>> {
+        match self {
+            DebianChange::Removed(path) => {
+                let abspath = tree.abspath(path)?;
+                if abspath.is_dir() {
+                    std::fs::remove_dir_all(&abspath)?;
+                } else if abspath.symlink_metadata().is_ok() {
+                    std::fs::remove_file(&abspath)?;
+                }
+                if tree.is_versioned(path) {
+                    tree.remove(&[path])?;
+                }
+            }
+            DebianChange::Directory(path) => tree.mkdir(path)?,
+            DebianChange::File {
+                path,
+                contents,
+                permissions,
+            } => {
+                tree.put_file_bytes_non_atomic(path, contents)?;
+                std::fs::set_permissions(tree.abspath(path)?, permissions.clone())?;
+                if !tree.is_versioned(path) {
+                    tree.add(&[path])?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Read what changed under debian/.
+fn read_debian_changes(
+    tree: &dyn PyWorkingTree,
+    basis_tree: &dyn PyTree,
+    debian_path: &Path,
+) -> Result<Vec<DebianChange>, Box<dyn std::error::Error>> {
+    if !tree.is_versioned(debian_path) {
+        return Ok(vec![]);
+    }
+    let _tree_lock = tree.lock_read()?;
+    let _basis_lock = basis_tree.lock_read()?;
+    let mut ret = vec![];
+    for change in tree.iter_changes(basis_tree, Some(&[debian_path]), None, None)? {
+        let change = change?;
+        let (old_path, new_path) = change.path;
+        if let Some(old_path) = old_path.filter(|path| Some(path) != new_path.as_ref()) {
+            ret.push(DebianChange::Removed(old_path));
+        }
+        let Some(path) = new_path.filter(|path| path.starts_with(debian_path)) else {
+            continue;
+        };
+        ret.push(match change.kind.1 {
+            Some(Kind::File) => DebianChange::File {
+                contents: tree.get_file_text(&path)?,
+                permissions: std::fs::metadata(tree.abspath(&path)?)?.permissions(),
+                path,
+            },
+            Some(Kind::Directory) => DebianChange::Directory(path),
+            // Such as a file that is versioned but missing.
+            None => DebianChange::Removed(path),
+            Some(kind) => {
+                return Err(format!("unsupported change to {} {}", kind, path.display()).into());
+            }
+        });
+    }
+    Ok(ret)
+}
+
 /// Move upstream changes to patch.
 ///
 /// # Arguments
@@ -470,27 +558,44 @@ where
     } else {
         chrono::Utc::now().naive_utc().date()
     };
-    let mut diff = Vec::new();
-    breezyshim::diff::show_diff_trees(basis_tree, local_tree, &mut diff, None, None)
-        .map_err(|e| format!("Failed to generate diff: {}", e))?;
     let subpath_str = subpath
         .to_str()
         .ok_or_else(|| format!("Subpath {} is not valid UTF-8", subpath.display()))?;
+    let debian_path = subpath.join("debian");
+    let debian_changes = read_debian_changes(local_tree, basis_tree, &debian_path)
+        .map_err(|e| format!("Failed to read changes to debian/: {}", e))?;
+    if !debian_changes.is_empty() {
+        // The changes to debian/ don't belong in the patch.
+        let debian_path_str = debian_path
+            .to_str()
+            .ok_or_else(|| format!("Path {} is not valid UTF-8", debian_path.display()))?;
+        reset_tree(local_tree, Some(basis_tree), debian_path_str)
+            .map_err(|e| format!("Failed to revert changes to debian/: {}", e))?;
+    }
+    let mut diff = Vec::new();
+    breezyshim::diff::show_diff_trees(basis_tree, local_tree, &mut diff, None, None)
+        .map_err(|e| format!("Failed to generate diff: {}", e))?;
     reset_tree_with_dirty_tracker(local_tree, Some(basis_tree), subpath_str, dirty_tracker)
         .map_err(|e| format!("Failed to reset tree: {}", e))?;
+    for change in &debian_changes {
+        change
+            .apply(local_tree)
+            .map_err(|e| format!("Failed to restore {}: {}", change.path().display(), e))?;
+    }
     // See https://dep-team.pages.debian.net/deps/dep3/ for fields.
     let mut dep3_header = dep3::lossless::PatchHeader::new();
     dep3_header.set_description(description);
     dep3_header.set_origin(None, dep3::Origin::Other("other".into()));
     dep3_header.set_last_update(timestamp);
     let patches_directory = subpath.join(tree_patches_directory(local_tree, subpath));
-    let (specific_files, patchname) = add_patch(
+    let (mut specific_files, patchname) = add_patch(
         local_tree,
         &patches_directory,
         patch_name,
         diff.as_slice(),
         Some(dep3_header),
     )?;
+    specific_files.extend(debian_changes.iter().map(|c| c.path().to_path_buf()));
     Ok((specific_files, patchname))
 }
 
@@ -557,6 +662,77 @@ Last-Update: 2020-01-01
             ),
             "{:?}",
             patch
+        );
+    }
+
+    #[test]
+    fn test_debian_changes() {
+        breezyshim::init();
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path();
+        let tree = breezyshim::controldir::create_standalone_workingtree(
+            path,
+            &ControlDirFormat::default(),
+        )
+        .unwrap();
+        let files = ["foo", "debian/control", "debian/docs"];
+        std::fs::create_dir(path.join("debian")).unwrap();
+        for file in files {
+            std::fs::write(path.join(file), b"old\n").unwrap();
+        }
+        tree.add(&[Path::new("debian")]).unwrap();
+        tree.add(&files.map(Path::new)).unwrap();
+        tree.build_commit()
+            .message("Initial")
+            .committer("Test Suite <test@suite.example.com>")
+            .commit()
+            .unwrap();
+
+        std::fs::write(path.join("foo"), b"new\n").unwrap();
+        std::fs::write(path.join("debian/control"), b"new\n").unwrap();
+        std::fs::write(path.join("debian/install"), b"added\n").unwrap();
+        tree.add(&[Path::new("debian/install")]).unwrap();
+        std::fs::remove_file(path.join("debian/docs")).unwrap();
+        tree.remove(&[Path::new("debian/docs")]).unwrap();
+
+        let (mut specific_files, _name) = super::move_upstream_changes_to_patch(
+            &tree,
+            &tree.basis_tree().unwrap(),
+            Path::new(""),
+            "patch",
+            "This is a description",
+            None,
+            Some(chrono::NaiveDate::from_ymd_opt(2020, 1, 1).unwrap()),
+        )
+        .unwrap();
+
+        let read = |file: &str| std::fs::read_to_string(path.join(file)).unwrap();
+        assert_eq!("old\n", read("foo"));
+        assert_eq!("new\n", read("debian/control"));
+        assert_eq!("added\n", read("debian/install"));
+        assert!(tree.is_versioned(Path::new("debian/install")));
+        let mut names: Vec<_> = std::fs::read_dir(path.join("debian"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(vec!["control", "install", "patches"], names);
+        let patch = read("debian/patches/patch.patch");
+        assert!(
+            patch.contains("+++ b/foo") || patch.contains("+++ foo"),
+            "{patch}"
+        );
+        assert!(!patch.contains("debian/"), "{patch}");
+        specific_files.sort();
+        assert_eq!(
+            vec![
+                PathBuf::from("debian/control"),
+                PathBuf::from("debian/docs"),
+                PathBuf::from("debian/install"),
+                PathBuf::from("debian/patches/patch.patch"),
+                PathBuf::from("debian/patches/series"),
+            ],
+            specific_files
         );
     }
 }
