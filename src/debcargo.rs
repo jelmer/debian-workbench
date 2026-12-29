@@ -86,14 +86,21 @@ impl DebcargoEditor {
     }
 
     /// Open a debcargo.toml file in a directory.
+    ///
+    /// The Cargo.toml file is optional, since packaging repositories often
+    /// just have the debian directory. The name of the crate isn't known then.
     pub fn from_directory(path: &std::path::Path) -> Result<Self, std::io::Error> {
         let debcargo_toml_path = path.join("debian/debcargo.toml");
         let debcargo_toml = std::fs::read_to_string(&debcargo_toml_path)?;
-        let cargo_toml = std::fs::read_to_string(path.join("Cargo.toml"))?;
+        let cargo = match std::fs::read_to_string(path.join("Cargo.toml")) {
+            Ok(cargo_toml) => Some(cargo_toml.parse().unwrap()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
         Ok(Self {
             debcargo_toml_path: Some(debcargo_toml_path),
             debcargo: debcargo_toml.parse().unwrap(),
-            cargo: Some(cargo_toml.parse().unwrap()),
+            cargo,
         })
     }
 
@@ -128,40 +135,41 @@ impl DebcargoEditor {
     }
 
     /// Return an iterator over the binaries in the package.
+    ///
+    /// There are none if the name of the crate isn't known.
     pub fn binaries(&mut self) -> impl Iterator<Item = DebcargoBinary<'_>> {
         let semver_suffix = self.semver_suffix();
+        let krate = self
+            .crate_name()
+            .map(str::to_string)
+            .zip(self.crate_version());
 
         let mut ret: HashMap<String, String> = HashMap::new();
-        ret.insert(
-            debcargo_binary_name(
-                self.crate_name().unwrap(),
-                &if semver_suffix {
-                    format!("-{}", semver_pair(&self.crate_version().unwrap()))
-                } else {
-                    "".to_string()
-                },
-            ),
-            "lib".to_string(),
-        );
+        if let Some((crate_name, crate_version)) = krate.as_ref() {
+            let suffix = if semver_suffix {
+                format!("-{}", semver_pair(crate_version))
+            } else {
+                "".to_string()
+            };
+            ret.insert(debcargo_binary_name(crate_name, &suffix), "lib".to_string());
 
-        if self
-            .debcargo
-            .get("bin")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(!semver_suffix)
-        {
-            let bin_name = self
+            if self
                 .debcargo
-                .get("bin_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or_else(|| self.crate_name().unwrap());
-            ret.insert(bin_name.to_owned(), "bin".to_string());
+                .get("bin")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(!semver_suffix)
+            {
+                let bin_name = self
+                    .debcargo
+                    .get("bin_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(crate_name);
+                ret.insert(bin_name.to_owned(), "bin".to_string());
+            }
         }
 
         let global_summary = self.global_summary();
         let global_description = self.global_description();
-        let crate_name = self.crate_name().unwrap().to_string();
-        let crate_version = self.crate_version().unwrap();
         let features = self.features();
 
         self.debcargo
@@ -169,14 +177,15 @@ impl DebcargoEditor {
             .iter_mut()
             .filter_map(move |(key, item)| {
                 let kind = ret.remove(&key.to_string())?;
+                let (crate_name, crate_version) = krate.clone()?;
                 Some(DebcargoBinary::new(
                     kind,
                     key.to_string(),
                     item.as_table_mut().unwrap(),
                     global_summary.clone(),
                     global_description.clone(),
-                    crate_name.clone(),
-                    crate_version.clone(),
+                    crate_name,
+                    crate_version,
                     semver_suffix,
                     features.clone(),
                 ))
@@ -769,6 +778,25 @@ mod tests {
         assert_eq!(editor.source().name(), None);
         assert_eq!(editor.source().uploaders(), None);
         assert_eq!(editor.source().homepage(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn test_from_directory_without_cargo_toml() {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::create_dir(td.path().join("debian")).unwrap();
+        let path = td.path().join("debian/debcargo.toml");
+        std::fs::write(&path, "overlay = \".\"\n\n[source]\n").unwrap();
+
+        let mut editor = super::DebcargoEditor::from_directory(td.path()).unwrap();
+        assert!(editor.cargo.is_none());
+        assert_eq!(editor.source().name(), None);
+        assert_eq!(editor.binaries().count(), 0);
+        editor.source().set_section("rust");
+        assert!(editor.commit().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "overlay = \".\"\n\n[source]\nsection = \"rust\"\n"
+        );
     }
 
     #[test]
