@@ -64,14 +64,14 @@ impl DebcargoEditor {
     fn crate_name(&self) -> Option<&str> {
         self.cargo
             .as_ref()
-            .and_then(|c| c["package"]["name"].as_str())
+            .and_then(|c| c.get("package")?.get("name")?.as_str())
     }
 
     /// Return the version of the crate.
     fn crate_version(&self) -> Option<semver::Version> {
         self.cargo
             .as_ref()
-            .and_then(|c| c["package"]["version"].as_str())
+            .and_then(|c| c.get("package")?.get("version")?.as_str())
             .map(|s| semver::Version::parse(s).unwrap())
     }
 
@@ -181,7 +181,7 @@ impl DebcargoEditor {
             Some(format!("{} - Rust source code", summary))
         } else {
             self.cargo.as_ref().and_then(|c| {
-                c["package"]
+                c.get("package")?
                     .get("description")
                     .and_then(|v| v.as_str())
                     .map(|s| s.split('\n').next().unwrap().to_string())
@@ -760,6 +760,23 @@ mod tests {
         assert_eq!(editor.source().name(), None);
         assert_eq!(editor.source().uploaders(), None);
         assert_eq!(editor.source().homepage(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn test_virtual_workspace() {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::create_dir(td.path().join("debian")).unwrap();
+        std::fs::write(td.path().join("debian/debcargo.toml"), "overlay = \".\"\n").unwrap();
+        std::fs::write(
+            td.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"foo\"]\n",
+        )
+        .unwrap();
+        let mut editor = super::DebcargoEditor::from_directory(td.path()).unwrap();
+        assert_eq!(editor.crate_name(), None);
+        assert_eq!(editor.crate_version(), None);
+        assert_eq!(editor.global_summary(), None);
+        assert_eq!(editor.source().name(), None);
     }
 
     #[test]
