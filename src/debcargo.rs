@@ -121,7 +121,7 @@ impl DebcargoEditor {
     }
 
     fn semver_suffix(&self) -> bool {
-        self.debcargo["source"]
+        self.debcargo
             .get("semver_suffix")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
@@ -136,7 +136,7 @@ impl DebcargoEditor {
             debcargo_binary_name(
                 self.crate_name().unwrap(),
                 &if semver_suffix {
-                    semver_pair(&self.crate_version().unwrap())
+                    format!("-{}", semver_pair(&self.crate_version().unwrap()))
                 } else {
                     "".to_string()
                 },
@@ -144,9 +144,16 @@ impl DebcargoEditor {
             "lib".to_string(),
         );
 
-        if self.debcargo["bin"].as_bool().unwrap_or(!semver_suffix) {
-            let bin_name = self.debcargo["bin_name"]
-                .as_str()
+        if self
+            .debcargo
+            .get("bin")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(!semver_suffix)
+        {
+            let bin_name = self
+                .debcargo
+                .get("bin_name")
+                .and_then(|v| v.as_str())
                 .unwrap_or_else(|| self.crate_name().unwrap());
             ret.insert(bin_name.to_owned(), "bin".to_string());
         }
@@ -199,7 +206,7 @@ impl DebcargoEditor {
     fn features(&self) -> Option<HashSet<String>> {
         self.cargo
             .as_ref()
-            .and_then(|c| c["features"].as_table())
+            .and_then(|c| c.get("features")?.as_table())
             .map(|t| t.iter().map(|(k, _)| k.to_string()).collect())
     }
 }
@@ -372,15 +379,14 @@ impl DebcargoSource<'_> {
     pub fn maintainer(&self) -> &str {
         self.main
             .debcargo
-            .get("source")
-            .and_then(|s| s.get("maintainer"))
+            .get("maintainer")
             .and_then(|v| v.as_str())
             .unwrap_or(DEFAULT_MAINTAINER)
     }
 
     /// Set the maintainer.
     pub fn set_maintainer(&mut self, maintainer: &str) -> &mut Self {
-        self.toml_section_mut()["maintainer"] = value(maintainer);
+        self.main.debcargo["maintainer"] = value(maintainer);
         self
     }
 
@@ -388,8 +394,7 @@ impl DebcargoSource<'_> {
     pub fn uploaders(&self) -> Option<Vec<String>> {
         self.main
             .debcargo
-            .get("source")
-            .and_then(|s| s.get("uploaders"))
+            .get("uploaders")
             .and_then(|x| x.as_array())
             .map(|a| {
                 a.iter()
@@ -405,7 +410,7 @@ impl DebcargoSource<'_> {
         for u in uploaders {
             array.push(u);
         }
-        self.toml_section_mut()["uploaders"] = value(array);
+        self.main.debcargo["uploaders"] = value(array);
         self
     }
 
@@ -684,8 +689,13 @@ fn debnormalize(s: &str) -> String {
     s.to_lowercase().replace('_', "-")
 }
 
+/// Return the part of a version that has to match for semver compatibility.
 fn semver_pair(s: &semver::Version) -> String {
-    format!("{}.{}", s.major, s.minor)
+    if s.major == 0 {
+        format!("0.{}", s.minor)
+    } else {
+        s.major.to_string()
+    }
 }
 
 fn debcargo_binary_name(crate_name: &str, suffix: &str) -> String {
@@ -718,8 +728,8 @@ mod tests {
 
     #[test]
     fn test_semver_pair() {
-        assert_eq!(super::semver_pair(&"1.2.3".parse().unwrap()), "1.2");
-        assert_eq!(super::semver_pair(&"1.2.6".parse().unwrap()), "1.2");
+        assert_eq!(super::semver_pair(&"1.2.3".parse().unwrap()), "1");
+        assert_eq!(super::semver_pair(&"0.2.6".parse().unwrap()), "0.2");
     }
 
     #[test]
@@ -738,8 +748,7 @@ mod tests {
         editor.debcargo["source"]["section"] = toml_edit::value("notrust");
         editor.debcargo["source"]["priority"] = toml_edit::value("optional");
         editor.debcargo["source"]["requires_root"] = toml_edit::value("no");
-        editor.debcargo["source"]["maintainer"] =
-            toml_edit::value("Jelmer Vernooij <jelmer@debian.org>");
+        editor.debcargo["maintainer"] = toml_edit::value("Jelmer Vernooij <jelmer@debian.org>");
 
         assert_eq!(editor.source().standards_version(), "4.5.1");
         assert_eq!(
@@ -760,6 +769,62 @@ mod tests {
         assert_eq!(editor.source().name(), None);
         assert_eq!(editor.source().uploaders(), None);
         assert_eq!(editor.source().homepage(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn test_empty_config() {
+        let mut editor = super::DebcargoEditor::new();
+        editor.cargo = Some(
+            "[package]\nname = \"foo\"\nversion = \"1.2.3\"\n"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(editor.source().name(), Some("rust-foo".to_string()));
+        assert_eq!(editor.binaries().count(), 0);
+    }
+
+    #[test]
+    fn test_semver_suffix() {
+        let mut editor = super::DebcargoEditor::from(
+            "semver_suffix = true\n"
+                .parse::<toml_edit::DocumentMut>()
+                .unwrap(),
+        );
+        editor.cargo = Some(
+            "[package]\nname = \"foo\"\nversion = \"1.2.3\"\n"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(editor.source().name(), Some("rust-foo-1".to_string()));
+    }
+
+    #[test]
+    fn test_set_maintainer_and_uploaders() {
+        let mut editor = super::DebcargoEditor::from(
+            "[source]\nsection = \"rust\"\n"
+                .parse::<toml_edit::DocumentMut>()
+                .unwrap(),
+        );
+        editor
+            .source()
+            .set_maintainer("Joe Example <joe@example.com>")
+            .set_uploaders(vec!["Jane Example <jane@example.com>".to_string()]);
+        assert_eq!(
+            editor.debcargo.to_string(),
+            r#"maintainer = "Joe Example <joe@example.com>"
+uploaders = ["Jane Example <jane@example.com>"]
+[source]
+section = "rust"
+"#
+        );
+        assert_eq!(
+            editor.source().maintainer(),
+            "Joe Example <joe@example.com>"
+        );
+        assert_eq!(
+            editor.source().uploaders(),
+            Some(vec!["Jane Example <jane@example.com>".to_string()])
+        );
     }
 
     #[test]
