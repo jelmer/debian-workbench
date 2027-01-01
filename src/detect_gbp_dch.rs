@@ -281,7 +281,10 @@ fn changelog_stats(
                     continue;
                 }
                 Ok(cl_lines) => {
-                    if String::from_utf8_lossy(cl_lines[0].as_slice()).contains("UNRELEASED") {
+                    if cl_lines
+                        .first()
+                        .is_some_and(|line| String::from_utf8_lossy(line).contains("UNRELEASED"))
+                    {
                         ret.unreleased_references += 1;
                     }
                 }
@@ -645,6 +648,23 @@ pristine-tar = False
             update_changelog: false,
             explanation: "Assuming changelog does not need to be updated, since changelog entries are usually updated in separate commits.".to_string(),
         }), guess_update_changelog(&tree, Path::new("debian"), None));
+    }
+
+    #[test]
+    fn test_changelog_stats_empty_changelog() {
+        let td = tempfile::tempdir().unwrap();
+        let tree = create_standalone_workingtree(td.path(), &ControlDirFormat::default()).unwrap();
+        std::fs::create_dir(td.path().join("debian")).unwrap();
+        std::fs::write(td.path().join("debian/changelog"), b"").unwrap();
+        tree.add(&[Path::new("debian"), Path::new("debian/changelog")])
+            .unwrap();
+        tree.build_commit()
+            .committer(COMMITTER)
+            .message("rev1")
+            .commit()
+            .unwrap();
+        let stats = changelog_stats(&tree.branch(), 10, Path::new("debian"));
+        assert_eq!(0, stats.unreleased_references);
     }
 
     #[test]
